@@ -8,6 +8,7 @@ import re
 import threading
 import wave
 import webbrowser
+from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -17,14 +18,17 @@ VOICES = ROOT / "voices"
 # Keep the model download inside the project instead of the user profile.
 os.environ.setdefault("HF_HOME", str(ROOT / "models"))
 
+import librosa
 import numpy as np
 import torch
 
 import bangla
+import sample
 
 PORT = 18765
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_TEXT = 5000
+CLOSE_MATCH = 0.87  # likeness (see below) at which another take is not worth the wait
 STATIC = {"/", "/index.html", "/classic.html", "/studio.js", "/dictionary.js"}
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,39}")
 RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com\d|lpt\d)")
@@ -45,6 +49,7 @@ lock = threading.Lock()  # one GPU job at a time
 model = None
 language = None  # which model is loaded; only one fits comfortably in 6 GB
 conditionals = {}  # (sample file, mtime) -> prepared voice
+advice_cache = {}  # (sample file, mtime) -> tips for a better recording
 
 
 def get_model(wanted):
@@ -59,12 +64,27 @@ def get_model(wanted):
         if wanted != "English":
             model = bangla.load(device, english=wanted == "Expressive English")
         else:
-            from chatterbox.tts_turbo import ChatterboxTurboTTS
-
-            model = ChatterboxTurboTTS.from_pretrained(device=device)
+            model = load_turbo(device)
         language = wanted
         print("Model ready.", flush=True)
     return model
+
+
+def load_turbo(device):
+    from chatterbox.tts_turbo import REPO_ID, ChatterboxTurboTTS
+    from huggingface_hub import snapshot_download
+
+    # Use finished files without asking the network, so a dropped connection cannot stop the app
+    # and nothing is downloaded twice.
+    needed = ("t3_turbo_v1.safetensors", "s3gen_meanflow.safetensors", "ve.safetensors", "vocab.json",
+              "merges.txt", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "conds.pt")
+    try:
+        folder = Path(snapshot_download(REPO_ID, local_files_only=True))
+        if all((folder / name).is_file() for name in needed):
+            return ChatterboxTurboTTS.from_local(folder, device)
+    except FileNotFoundError:
+        pass
+    return ChatterboxTurboTTS.from_local(snapshot_download(REPO_ID, allow_patterns=list(needed)), device)
 
 
 def voice_path(name, mood="natural"):
@@ -117,7 +137,53 @@ def pause_after(chunk, scale):
     return base * scale * random.uniform(0.85, 1.2)
 
 
-def speak(name, text, mood="natural", strength=1.0):
+def likeness(tts, samples):
+    """How close generated speech is to the cloned voice, from -1 to 1."""
+    wav = librosa.resample(samples, orig_sr=tts.sr, target_sr=16000)
+    made = tts.ve.embeds_from_wavs([wav], sample_rate=16000).mean(axis=0)
+    real = tts.conds.t3.speaker_emb.detach().cpu().numpy().reshape(-1)
+    return float(made @ real / (np.linalg.norm(made) * np.linalg.norm(real) + 1e-9))
+
+
+def complete_take(tts, make, letters):
+    """Make one take; try again if its length shows that words were skipped or repeated."""
+    best = None
+    for _ in range(3):
+        try:
+            samples = bangla.trim(make(), tts.sr).squeeze(0).numpy()
+        except RuntimeError as error:
+            if "Kernel size" not in str(error):
+                raise
+            continue  # the model stopped before saying anything
+        pace = len(samples) / tts.sr / letters
+        if letters < 20 or 0.035 <= pace <= 0.13:  # very short texts vary too much to judge
+            return samples
+        off = abs(np.log(pace / 0.07))
+        if best is None or off < best[0]:
+            best = (off, samples)
+    if best is None:
+        raise ValueError("The model could not say that text. Try again or change the wording.")
+    return best[1]
+
+
+def best_take(tts, make, takes, letters):
+    """Every take comes out a little different: keep the one that sounds most like the voice."""
+    options = []
+    for _ in range(takes):
+        samples = complete_take(tts, make, letters)
+        if takes == 1:
+            return samples
+        score = likeness(tts, samples)
+        options.append((score, samples))
+        if score >= CLOSE_MATCH:
+            return samples
+    # A take far shorter or longer than the others has skipped or repeated words.
+    middle = float(np.median([len(o) for _, o in options]))
+    usable = [o for o in options if 0.7 * middle <= len(o[1]) <= 1.4 * middle] or options
+    return max(usable, key=lambda o: o[0])[1]
+
+
+def speak(name, text, mood="natural", strength=1.0, takes=1):
     if not voice_path(name, mood).is_file() and not voice_path(name).is_file():
         raise ValueError("That voice no longer exists.")
     segments = split_moods(text, mood)
@@ -140,14 +206,12 @@ def speak(name, text, mood="natural", strength=1.0):
             exaggeration, cfg_weight, temperature, pause = MOODS[m]
             use_sample(tts, name, m, wanted)
             if wanted == "English":
-                audio = tts.generate(chunk, temperature=0.8)
+                make = partial(tts.generate, chunk, temperature=0.8)
             else:
                 if m != "natural":
                     exaggeration = mood_level(exaggeration, strength, wanted)
-                audio = bangla.generate(tts, chunk, exaggeration, cfg_weight, temperature)
-            samples = bangla.trim(audio, tts.sr).squeeze(0).numpy()
-            peak = np.abs(samples).max()
-            parts.append(samples * (0.95 / peak) if peak > 0.95 else samples)
+                make = partial(bangla.generate, tts, chunk, exaggeration, cfg_weight, temperature)
+            parts.append(sample.level(best_take(tts, make, takes, len(chunk)), tts.sr, -19))
             if index < len(jobs) - 1:
                 parts.append(np.zeros(int(tts.sr * pause_after(chunk, pause)), dtype=np.float32))
         sr = tts.sr
@@ -169,16 +233,30 @@ def use_sample(tts, name, mood, engine):
     key = (path.name, path.stat().st_mtime_ns)
     if key not in conditionals:
         if engine == "English":
-            tts.prepare_conditionals(str(path), norm_loudness=False)
+            tts.prepare_conditionals(sample.prepare(path), norm_loudness=False)
         else:
-            tts.prepare_conditionals(str(path))
+            tts.prepare_conditionals(sample.prepare(path))
         conditionals[key] = tts.conds
     tts.conds = conditionals[key]
 
 
+def voice_advice(path):
+    key = (path.name, path.stat().st_mtime_ns)
+    if key not in advice_cache:
+        try:
+            advice_cache[key] = sample.advice(path)
+        except Exception as error:  # advice must never stop the voice list from loading
+            print(f"Could not check {path.name}: {error}", flush=True)
+            advice_cache[key] = []
+    return advice_cache[key]
+
+
 def list_voices():
     names = sorted(p.stem for p in VOICES.glob("*.wav") if "." not in p.stem)
-    return [{"name": n, "moods": [m for m in MOODS if voice_path(n, m).is_file()]} for n in names if NAME.fullmatch(n)]
+    return [
+        {"name": n, "moods": [m for m in MOODS if voice_path(n, m).is_file()], "advice": voice_advice(voice_path(n))}
+        for n in names if NAME.fullmatch(n)
+    ]
 
 
 def to_wav(samples, sr):
@@ -259,7 +337,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if not text or len(text) > MAX_TEXT:
                     raise ValueError(f"Enter 1-{MAX_TEXT} characters of text.")
                 strength = min(1.5, max(0.3, float(job.get("strength", 1))))
-                audio = speak(str(job.get("voice", "")), text, str(job.get("mood", "natural")), strength)
+                takes = min(3, max(1, int(job.get("takes", 1))))
+                audio = speak(str(job.get("voice", "")), text, str(job.get("mood", "natural")), strength, takes)
                 return self.reply(200, audio, "audio/wav")
             self.reply(404, {"error": "Not found"})
         except (ValueError, wave.Error, EOFError) as error:

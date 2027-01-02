@@ -14,6 +14,8 @@ REPO = "EMTIAZZ/banglabox-bangladeshi-bangla-tts"
 REVISION = "b3766b4afae25fed3f6a23d81899d8f5ab3c3da3"
 BASE_REPO = "ResembleAI/chatterbox"
 BASE_REVISION = "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18"
+TURBO_REPO = "ResembleAI/chatterbox-turbo"
+TURBO_REVISION = "749d1c1a46eb10492095d68fbcf55691ccf137cd"
 LORA_SCALE = 192 / 96  # lora_alpha / r from the adapter's config
 PREFIX = "base_model.model."
 
@@ -106,8 +108,10 @@ def load(device, english=False):
 
     ve = VoiceEncoder()
     ve.load_state_dict(load_file(hf_hub_download(BASE_REPO, "ve.safetensors", revision=BASE_REVISION)))
-    s3gen = S3Gen()
-    s3gen.load_state_dict(load_file(hf_hub_download(BASE_REPO, "s3gen.safetensors", revision=BASE_REVISION)), strict=False)
+    # Turbo's audio stage needs 2 steps instead of 10: several times faster on a processor, and the
+    # voice measured about as close.
+    s3gen = S3Gen(meanflow=True)
+    s3gen.load_state_dict(load_file(hf_hub_download(TURBO_REPO, "s3gen_meanflow.safetensors", revision=TURBO_REVISION)), strict=True)
     for part in (ve, s3gen):
         part.to(device).eval()
     return ChatterboxTTS(t3, s3gen, ve, tokenizer, device)

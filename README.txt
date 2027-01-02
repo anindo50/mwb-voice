@@ -27,7 +27,11 @@ After an update, close the old window and run START.bat again.
 
 English moods use the original Chatterbox model (MIT); its files come with BanglaBox.
 
-Voices are saved as WAV files in the voices folder.
+Voices are saved as WAV files in the voices folder. Before cloning, the app removes rumble,
+shortens pauses and starts from the best part of the recording; the saved file is not changed.
+Tips under the voice list say what would make a recording better. Quality "Best of 3" makes each
+sentence up to three times and keeps the one most like the voice. It stops early on a close
+match; otherwise it takes three times as long.
 
 The old clip-stitching app (no AI) is at classic.html; its saved library is kept
 by the browser as before. See CMUDICT-LICENSE.txt for its dictionary.

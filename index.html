@@ -36,6 +36,7 @@ while really sounding happy, sad or angry. That mood will copy your own delivery
 <section>
 <h2>2. Speak</h2>
 <label for="voice">Voice</label><select id="voice"></select>
+<p><small id="advice"></small></p>
 <button id="play">Preview voice</button><button id="remove">Delete voice</button>
 <label for="mood">Mood</label><select id="mood"></select>
 <p id="moodinfo"><small></small></p>
@@ -44,6 +45,7 @@ while really sounding happy, sad or angry. That mood will copy your own delivery
 <div id="tags"><small>Add a reaction (English, Natural mood only): </small></div>
 <label>Emotion strength <input id="strength" type="range" min="0.3" max="1.5" step="0.1" value="1"></label>
 <p><small>Bangla is detected automatically when you type in Bangla letters. The first run after changing language, or between Natural and a mood in English, takes longer while the model loads.</small></p>
+<label for="takes">Quality</label><select id="takes"><option value="1">Normal</option><option value="3">Best of 3: tries up to 3 times for a closer match (slower)</option></select>
 <button id="example">English mood example</button><button id="bangla">Bangla mood example</button>
 <button id="speak" class="primary">Generate &amp; play</button><button id="save" disabled>Save WAV</button>
 <audio id="output" controls></audio>
@@ -75,7 +77,9 @@ async function refresh(selected) {
 
 // Tell the user whether a mood uses their own recording or is acted out by the model.
 function showMoods() {
-  const recorded = voices.find(v => v.name === $('voice').value)?.moods || [];
+  const saved = voices.find(v => v.name === $('voice').value);
+  const recorded = saved?.moods || [];
+  $('advice').textContent = saved?.advice.length ? 'To make this voice closer, record it again. Now: ' + saved.advice.join('; ') + '.' : '';
   const mood = $('mood').value;
   for (const option of $('mood').options)
     option.textContent = title(option.value) + (option.value !== 'natural' && recorded.includes(option.value) ? ' (your recording)' : '');
@@ -177,7 +181,7 @@ async function speakWith(text) {
   status('Generating… (the first run loads the model and takes longer)');
   try {
     result = await (await api('/api/speak', {method: 'POST', body: JSON.stringify(
-      {voice: $('voice').value, text, mood: $('mood').value, strength: Number($('strength').value)})})).blob();
+      {voice: $('voice').value, text, mood: $('mood').value, strength: Number($('strength').value), takes: Number($('takes').value)})})).blob();
     if (outputUrl) URL.revokeObjectURL(outputUrl);
     $('output').src = outputUrl = URL.createObjectURL(result);
     $('save').disabled = false;
